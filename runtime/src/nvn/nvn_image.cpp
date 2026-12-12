@@ -125,13 +125,23 @@ GpuImage* image_of(uint64_t guest) {
                 static uint64_t shares = 0;
                 if (++shares % 1000 == 1) log("nvn/vk: %llu textures shared an image with another", (unsigned long long)shares);
                 t->image = shared;
-                // A CPU-written (pitch-linear) texture made again over memory another live object still covers: the
-                // image holds what that one uploaded, the memory may hold more. P5R makes a texture per film picture
-                // over a ring of six NV12 buffers; when the previous object over a buffer was not finalized yet, the
-                // new picture's luma was never uploaded and the film showed the picture of six frames before for one
-                // or two frames (its stutter, 21% of the frames on the Adreno 610). NX_SHARE_KEEP=1: as before.
+                // A new texture over reused CPU storage must upload its current contents, including tiled images.
+                // NieR's font35 reuses six pages of font36's allocation; keeping that upload mixed the old atlas
+                // with the new glyph UVs. Pitch-linear film buffers need the same refresh. Already-associated
+                // textures return above, and GPU-rendered aliases retain their image. Tiled COMPRESSIBLE targets
+                // also keep their initial clear: ensure_contents deliberately ignores their stale CPU storage.
+                // NX_SHARE_KEEP=1: as before.
                 static const bool keep = std::getenv("NX_SHARE_KEEP") != nullptr;
-                if (!keep && t->stride && !shared->rendered) t->mark_dirty(0, UINT64_MAX);
+                if (!keep && !shared->rendered && (t->stride || !(t->flags & 0x8))) {
+                    t->mark_dirty(0, UINT64_MAX);
+                    static uint32_t logged = 0;
+                    if (!t->stride && shared->uploaded && !shared->texels && logged < 32) {
+                        ++logged;
+                        log("nvn: shared tiled texture refresh %u: texture %llx memory %llx %ux%u format %#x",
+                            logged, (unsigned long long)guest, (unsigned long long)t->memory,
+                            t->width, t->height, t->format);
+                    }
+                }
                 return shared.get();
             }
     if ((t->image = reuse_image(*t))) return t->image.get();
