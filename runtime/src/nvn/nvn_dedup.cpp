@@ -26,6 +26,7 @@ namespace {
 struct Entry {
     uint64_t size = 0, padded = 0;
     Upload upload;
+    bool persistent = false;  // trimmed vertex bindings may only reuse copies in the upload ring
 };
 // By host address; several sizes of one address are rare, so the latest one is kept.
 std::map<const uint8_t*, Entry> g_copies;
@@ -76,7 +77,7 @@ void count_copy(const uint8_t* p, uint64_t size) {
 
 UploadKind g_upload_kind = kUploadOther;
 
-Upload dedup_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align) {
+Upload dedup_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align, bool persistent) {
     if (!p || !size) {
         Upload u = upload_alloc(padded, align);
         std::memset(u.ptr, 0, padded);
@@ -92,14 +93,14 @@ Upload dedup_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t a
         f = {p, g_generation, it->second};
         e = &f.entry;
     }
-    if (e && e->size == size && e->padded == padded && e->upload.offset % align == 0) {
+    if (e && (persistent || !e->persistent) && e->size == size && e->padded == padded && e->upload.offset % align == 0) {
         g_saved += padded;
         return e->upload;
     }
     Upload u;
-    if (g_upload_kind != kUploadOther && cache_upload(p, size, padded, align, u)) {  // nvn_buffer_cache.cpp
-        g_copies[p] = {size, padded, u};
-        f = {p, g_generation, {size, padded, u}};
+    if (persistent && g_upload_kind != kUploadOther && cache_upload(p, size, padded, align, u)) {  // nvn_buffer_cache.cpp
+        g_copies[p] = {size, padded, u, true};
+        f = {p, g_generation, {size, padded, u, true}};
         return u;
     }
     u = upload_alloc(padded, align);

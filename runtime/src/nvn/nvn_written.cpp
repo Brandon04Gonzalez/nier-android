@@ -517,7 +517,9 @@ bool draw_inputs(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, const C
                     vs->hash.c_str());
         }
         if (ranged && from < end && end <= size && (from > 0 || end + 4096 < size) && !written_overlaps(p, size)) {
-            Upload u = dedup_upload(p + from, end - from, (end - from + 15) & ~15ull, 16);
+            // A persistent-cache block starts at offset zero and may not allow rebasing by `from`.
+            // Keep these trimmed copies in the ring so a cache hit does not add a second prefix allocation.
+            Upload u = dedup_upload(p + from, end - from, (end - from + 15) & ~15ull, 16, false);
             if (u.offset >= from) {
                 u.offset -= from, u.ptr -= from;
             } else {  // too near the ring's start to bind at offset - from: a copy of [0, end) with only the fetched part
