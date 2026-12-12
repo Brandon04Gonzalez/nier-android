@@ -6,6 +6,7 @@
 #include <tuple>
 
 #include "nvn_vk.h"
+#include "nvn_panvk.h"
 
 namespace nx::nvn {
 
@@ -125,13 +126,23 @@ GpuImage* image_of(uint64_t guest) {
                 static uint64_t shares = 0;
                 if (++shares % 1000 == 1) log("nvn/vk: %llu textures shared an image with another", (unsigned long long)shares);
                 t->image = shared;
-                // A CPU-written (pitch-linear) texture made again over memory another live object still covers: the
-                // image holds what that one uploaded, the memory may hold more. P5R makes a texture per film picture
-                // over a ring of six NV12 buffers; when the previous object over a buffer was not finalized yet, the
-                // new picture's luma was never uploaded and the film showed the picture of six frames before for one
-                // or two frames (its stutter, 21% of the frames on the Adreno 610). NX_SHARE_KEEP=1: as before.
+                // A new texture over reused CPU storage must upload its current contents, including tiled images.
+                // NieR's font35 reuses six pages of font36's allocation; keeping that upload mixed the old atlas
+                // with the new glyph UVs. Pitch-linear film buffers need the same refresh. Already-associated
+                // textures return above, and GPU-rendered aliases retain their image. Tiled COMPRESSIBLE targets
+                // also keep their initial clear: ensure_contents deliberately ignores their stale CPU storage.
+                // NX_SHARE_KEEP=1: as before.
                 static const bool keep = std::getenv("NX_SHARE_KEEP") != nullptr;
-                if (!keep && t->stride && !shared->rendered) t->mark_dirty(0, UINT64_MAX);
+                if (!keep && !shared->rendered && (t->stride || !(t->flags & 0x8))) {
+                    t->mark_dirty(0, UINT64_MAX);
+                    static uint32_t logged = 0;
+                    if (!t->stride && shared->uploaded && !shared->texels && logged < 32) {
+                        ++logged;
+                        log("nvn: shared tiled texture refresh %u: texture %llx memory %llx %ux%u format %#x",
+                            logged, (unsigned long long)guest, (unsigned long long)t->memory,
+                            t->width, t->height, t->format);
+                    }
+                }
                 return shared.get();
             }
     if ((t->image = reuse_image(*t))) return t->image.get();
@@ -246,8 +257,16 @@ GpuImage* image_of(uint64_t guest) {
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (!check(p_vkAllocateMemory(vk_device(), &ai, nullptr, &img->memory), "vkAllocateMemory")) return nullptr;
-    p_vkBindImageMemory(vk_device(), img->image, img->memory, 0);
+    if (!check(p_vkAllocateMemory(vk_device(), &ai, nullptr, &img->memory), "vkAllocateMemory")) {
+        if (is_panvk()) p_vkDestroyImage(vk_device(), img->image, nullptr);
+        return nullptr;
+    }
+    VkResult bound = p_vkBindImageMemory(vk_device(), img->image, img->memory, 0);
+    if (is_panvk() && !check(bound, "vkBindImageMemory")) {
+        p_vkDestroyImage(vk_device(), img->image, nullptr);
+        p_vkFreeMemory(vk_device(), img->memory, nullptr);
+        return nullptr;
+    }
     constexpr VkComponentSwizzle kSwizzle[] = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R,
                                                VK_COMPONENT_SWIZZLE_G,    VK_COMPONENT_SWIZZLE_B,   VK_COMPONENT_SWIZZLE_A};
     img->swizzle = {kSwizzle[t->swizzle[0]], kSwizzle[t->swizzle[1]], kSwizzle[t->swizzle[2]], kSwizzle[t->swizzle[3]]};
@@ -258,7 +277,12 @@ GpuImage* image_of(uint64_t guest) {
     // A sampled depth/stencil view reads depth.
     vi.subresourceRange = {aspect == 3 ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT) : img->aspect, 0, img->levels, 0,
                            img->layers};
-    check(p_vkCreateImageView(vk_device(), &vi, nullptr, &img->view), "vkCreateImageView");
+    bool made_view = check(p_vkCreateImageView(vk_device(), &vi, nullptr, &img->view), "vkCreateImageView");
+    if (is_panvk() && !made_view) {
+        p_vkDestroyImage(vk_device(), img->image, nullptr);
+        p_vkFreeMemory(vk_device(), img->memory, nullptr);
+        return nullptr;
+    }
     static uint64_t created = 0;
     if (g_trace || ++created % 1000 == 0)  // a sample of what keeps being created
         log("nvn/vk: image %llu for texture %llx (memory %llx): %ux%u x%u layers, %u levels, target %u format %#x -> %d",

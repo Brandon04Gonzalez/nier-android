@@ -23,6 +23,11 @@
 #include <unordered_map>
 
 #include "nvn_pipeline.h"
+#include "nvn_texel_layers.h"
+#include "nvn_texel_batch.h"
+#include "nvn_cube_copy_plan.h"
+#include "nvn_nier_lighting_cube.h"
+#include "nvn_panvk.h"
 #include "nvn_ultrawide.h"
 #include "platform.h"
 
@@ -949,24 +954,172 @@ void apply_texel_writes(VkCommandBuffer cb, Texture& t, GpuImage& img) {
         t.has_writes.store(false, std::memory_order_release);
     }
     if (writes.empty()) return;
+    const bool panvk = is_panvk();
+    static const bool dedup = [] { const char* e = std::getenv("NX_NIER_PANVK_TEXEL_DEDUP"); return !e || e[0] != '0'; }();
+    const bool is3d_target = img.view_type == VK_IMAGE_VIEW_TYPE_3D;
+    const bool array_target = !is3d_target && texel_layered_target(t.target);
+    uint32_t bw = 1, bh = 1, bytes = 0;
+    if (panvk) format_block(t.format,bw,bh,bytes);
+    const bool scoped = panvk && nier_batched_texel_target(t);
+    const bool eligible = scoped && img.layers == t.depth && img.levels == std::max(1u, t.levels) && !is3d_target && !img.alpha_from_r && !img.hud && !img.uw &&
+        t.samples <= 1 && img.aspect == VK_IMAGE_ASPECT_COLOR_BIT && img.width == t.width &&
+        img.height == t.height && bw == 1 && bh == 1 && bytes &&
+        bytes == vk_block_bytes(img.format) && img.format == vk_format(t.format) &&
+        (array_target || img.layers == 1);
+    std::vector<uint8_t> keep;
+    if (eligible) {
+        keep = plan_texel_batch(writes, [&](const Texture::TexelWrite& w) {
+            if (w.level >= img.levels || w.level >= 32) return false;
+            const uint32_t width = std::max(1u,img.width >> w.level);
+            const uint32_t height = std::max(1u,img.height >> w.level);
+            return texel_range_fits(width,w.x,w.w) && texel_range_fits(height,w.y,w.h) &&
+                (array_target ? texel_range_fits(img.layers,w.z,w.d) : w.z == 0 && w.d == 1) &&
+                texel_bytes_fit(w.data.size(),w.w,w.h,w.d,bytes);
+        },dedup);
+    }
+    static const bool cube_batch = [] {
+        const char* e = std::getenv("NX_NIER_PANVK_CUBE_BATCH");
+        return !e || e[0] != '0';
+    }();
+    CubeCopyPlan cube_plan;
+    const bool grouped = cube_batch && dedup && eligible && t.target == 9 && t.width == 16 && t.height == 16 &&
+        t.depth == 384 && t.levels == 5 && t.format == 0x29 && img.layers == 384 && img.levels == 5 &&
+        img.format == VK_FORMAT_R16G16B16A16_SFLOAT && bytes == 8 &&
+        plan_cube_copies(writes,keep,cube_plan);
+    static uint64_t next_batch = 0, total_copies = 0;
+    uint64_t batch_id = 0, before_bytes = 0, kept_bytes = 0, kept = 0, invalid = 0, overwritten = 0;
+    bool trace_batch = false;
+    if (panvk) {
+        batch_id = ++next_batch;
+        for (size_t i=0;i<writes.size();++i) {
+            before_bytes += writes[i].data.size();
+            uint8_t action = eligible ? keep[i] : 1;
+            if (action == 1) { ++kept; kept_bytes += writes[i].data.size(); }
+            else if (action == 2) ++overwritten;
+            else ++invalid;
+        }
+        trace_batch = batch_id <= 8 || invalid || (grouped ? (batch_id % 60 == 0 || overwritten >= 1024) : writes.size() >= 64);
+        if (trace_batch)
+            log("nier: PanVK texel batch %llu begin t %.3f fmt %#x %ux%u layers %u levels %u target %u (raw levels %u samples %u): %zu writes, %llu kept, %llu overwritten, %llu invalid, %llu -> %llu bytes, dedup %d eligible %d total copies %llu",
+                (unsigned long long)batch_id,double(plat::monotonic_ns())/1e9,t.format,img.width,img.height,img.layers,img.levels,t.target,t.levels,t.samples,
+                writes.size(),(unsigned long long)kept,(unsigned long long)overwritten,(unsigned long long)invalid,
+                (unsigned long long)before_bytes,(unsigned long long)kept_bytes,int(dedup),int(eligible),(unsigned long long)total_copies);
+    }
+    if (eligible && !kept) return;
     img.texels = true;
     VkImageLayout back = img.layout;
     transition(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     bool is3d = img.view_type == VK_IMAGE_VIEW_TYPE_3D;
-    for (const auto& w : writes) {
+    // Only the observed cube and native-format arrays use this path.
+    // Preserve all other texture paths and system-driver behavior. Partial
+    // overlapping writes still need transfer-write dependencies between
+    // copies and between consecutive drained batches.
+    auto order_writes = [&] {
+        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        barrier.srcAccessMask = barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.oldLayout = barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = img.image;
+        barrier.subresourceRange = {img.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+        p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                               0, nullptr, 0, nullptr, 1, &barrier);
+    };
+    std::vector<const Texture::TexelWrite*> batch;
+    const bool ordered = eligible;
+    if (ordered && back == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) order_writes();
+    if (grouped) {
+        const uint64_t start_ns = plat::monotonic_ns();
+        // No copies overlap: a single transfer command can express every
+        // run. Never fill holes or merge unrelated mips/layers. The existing
+        // per-submit allocator owns the packed upload until its GPU fence.
+        Upload u = upload_alloc(cube_plan.bytes,16);
+        std::vector<VkBufferImageCopy> regions;
+        regions.reserve(cube_plan.runs.size());
+        for (const CubeCopyRun& run : cube_plan.runs) {
+            const uint64_t layer_bytes = uint64_t(run.extent)*run.extent*8;
+            for (uint32_t l = 0; l < run.layers; ++l) {
+                const auto& w = writes[cube_plan.order[run.first_write+l]];
+                std::memcpy(u.ptr+run.offset+uint64_t(l)*layer_bytes,w.data.data(),layer_bytes);
+            }
+            VkBufferImageCopy r{};
+            r.bufferOffset = u.offset + run.offset;
+            r.imageSubresource = {img.aspect,run.level,run.first_layer,run.layers};
+            r.imageExtent = {run.extent,run.extent,1};
+            regions.push_back(r);
+        }
+        p_vkCmdCopyBufferToImage(cb,u.buffer,img.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               uint32_t(regions.size()),regions.data());
+        total_copies += regions.size();
+        if (back != VK_IMAGE_LAYOUT_UNDEFINED) transition(cb,img,back);
+        const uint64_t elapsed = plat::monotonic_ns()-start_ns;
+        static uint64_t cube_batches=0,cube_writes=0,cube_regions=0,cube_ns=0;
+        ++cube_batches; cube_writes += cube_plan.order.size(); cube_regions += regions.size(); cube_ns += elapsed;
+        if (trace_batch || cube_batches <= 8 || cube_batches % 60 == 0 || elapsed > 20000000ull)
+            log("nier: PanVK cube batch %llu: %zu full-layer writes -> %zu regions, one copy call, %llu bytes, %.2f ms; cumulative %llu batches %llu writes %llu regions %.2f ms/batch",
+                (unsigned long long)batch_id,cube_plan.order.size(),regions.size(),(unsigned long long)cube_plan.bytes,
+                double(elapsed)/1e6,(unsigned long long)cube_batches,(unsigned long long)cube_writes,
+                (unsigned long long)cube_regions,double(cube_ns)/double(cube_batches)/1e6);
+        if (trace_batch)
+            log("nier: PanVK texel batch %llu end t %.3f copies %zu total %llu",
+                (unsigned long long)batch_id,double(plat::monotonic_ns())/1e9,regions.size(),(unsigned long long)total_copies);
+        return;
+    }
+    uint64_t batch_copies = 0;
+    for (size_t i=0;i<writes.size();++i) {
+        const auto& w = writes[i];
+        if (eligible && keep[i] != 1) continue;
         if (w.level >= img.levels) continue;
+        // Queued z is absolute for layered textures. Never silently clamp
+        // an invalid range into a different layer.
+        const bool layered = scoped && !is3d;
+        if (layered && !texel_layers_fit(img.layers, w.z, w.d)) {
+            static unsigned rejected = 0;
+            if (rejected++ < 16)
+                log("nvn: rejected texel upload outside image: first %u count %u total %u", w.z, w.d, img.layers);
+            continue;
+        }
+        if (ordered) {
+            // Bound the conflict-check window for large PanVK batches. A
+            // barrier before clearing the window orders all preceding writes.
+            if (panvk && batch.size() >= 256) { order_writes(); batch.clear(); }
+            auto intersects = [](uint32_t x, uint32_t n, uint32_t y, uint32_t m) {
+                return uint64_t(x) < uint64_t(y) + m && uint64_t(y) < uint64_t(x) + n;
+            };
+            bool overlap = false;
+            for (const auto* prior : batch)
+                if (w.level == prior->level && intersects(w.x,w.w,prior->x,prior->w) &&
+                    intersects(w.y,w.h,prior->y,prior->h) && intersects(w.z,w.d,prior->z,prior->d)) {
+                    overlap = true; break;
+                }
+            if (overlap) { order_writes(); batch.clear(); }
+            batch.push_back(&w);
+        }
         Upload u = upload(w.data.data(), w.data.size(), 16);
         VkBufferImageCopy r{};
         r.bufferOffset = u.offset;
         r.imageSubresource = {img.aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
                                   ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT)
                                   : img.aspect,
-                              w.level, is3d ? 0 : std::min(w.z, img.layers - 1), is3d ? 1 : std::min(w.d, img.layers)};
+                              w.level, is3d ? 0 : layered ? w.z : std::min(w.z, img.layers - 1),
+                              is3d ? 1 : layered ? w.d : std::min(w.d, img.layers)};
         r.imageOffset = {int32_t(w.x), int32_t(w.y), is3d ? int32_t(w.z) : 0};
         r.imageExtent = {w.w, w.h, is3d ? w.d : 1};
         p_vkCmdCopyBufferToImage(cb, u.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+        if (panvk) {
+            ++batch_copies;
+            ++total_copies;
+            if (batch_copies % 1024 == 0)
+                log("nier: PanVK texel batch %llu progress t %.3f copies %llu/%llu total %llu",
+                    (unsigned long long)batch_id,double(plat::monotonic_ns())/1e9,
+                    (unsigned long long)batch_copies,(unsigned long long)kept,(unsigned long long)total_copies);
+        }
+
     }
     if (back != VK_IMAGE_LAYOUT_UNDEFINED) transition(cb, img, back);
+    if (panvk && trace_batch)
+        log("nier: PanVK texel batch %llu end t %.3f copies %llu total %llu",
+            (unsigned long long)batch_id,double(plat::monotonic_ns())/1e9,
+            (unsigned long long)batch_copies,(unsigned long long)total_copies);
 }
 
 uint64_t g_submit_serial = 0;

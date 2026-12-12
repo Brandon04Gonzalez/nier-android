@@ -9,6 +9,9 @@
 #include <set>
 
 #include "nvn.h"
+#include "nvn_nier_lighting_cube.h"
+#include "nvn_texel_layers.h"
+#include "nvn_panvk.h"
 #include "nvn_pipeline.h"
 #include "nvn_ultrawide.h"
 #include "platform.h"
@@ -326,13 +329,13 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
         std::lock_guard lk(objects_lock());
         pool_textures()[t.pool].insert(guest);
     }
-    // Packaged (BNTX) textures were tiled offline with a block height often one step below the default
-    // (docs/nvn/TILING.md). The layout the builder returns does not carry it (it reads 1 for every texture in
-    // Wonder), so it only says "packaged", and the block height is the fit that matches every BNTX texture in the
-    // game: the smallest power of two >= rows * 3 / 32, at most 16 GOBs.
-    uint64_t layout = driver(c, "nvnTextureBuilderGetPackagedTextureLayout", {builder});
-    if (layout >= kModuleBase && layout < kKernelBase + kKernelSize) layout = ld<uint64_t>(layout);
-    if (layout) {
+    // This getter returns presence and writes layout data through its second argument.
+    // Without that argument, x1 still named the builder and the SDK overwrote its header.
+    // Keep the existing packaged-texture tiling heuristic unchanged in this ABI correction.
+    const uint64_t layout_out = scratch(c, 8);
+    st<uint64_t>(layout_out, 0);
+    const bool packaged = driver(c, "nvnTextureBuilderGetPackagedTextureLayout", {builder, layout_out}) != 0;
+    if (packaged) {
         uint32_t bw = 1, bh = 1, bytes = 0;
         format_block(t.format, bw, bh, bytes);
         uint32_t rows = (t.height + bh - 1) / bh, h = 1;
@@ -552,6 +555,19 @@ void write_texels(CPU& c, uint64_t row_stride, uint64_t image_stride) {
     w.level = v.base_level;
     w.x = ld<uint32_t>(region), w.y = ld<uint32_t>(region + 4), w.z = ld<uint32_t>(region + 8);
     w.w = ld<uint32_t>(region + 12), w.h = ld<uint32_t>(region + 16), w.d = std::max(1u, ld<uint32_t>(region + 20));
+    // Array/cube region.z is relative to its view's base layer. Resolve it
+    // before deduplication; writes to different layers must remain distinct.
+    if (is_panvk() && nier_batched_texel_target(*t)) {
+        const uint32_t relative_z = w.z;
+        if (!resolve_texel_z(t->target, v.min_layer, v.layers, relative_z, w.d, w.z) ||
+            !texel_layers_fit(t->depth, w.z, w.d) || w.level >= std::max(1u, t->levels)) {
+            static std::atomic<unsigned> rejected{0};
+            if (rejected.fetch_add(1, std::memory_order_relaxed) < 16)
+                log("nier: rejected layered texel write: base %u count %u z %u depth %u mip %u",
+                    v.min_layer, v.layers, relative_z, w.d, w.level);
+            return;
+        }
+    }
     uint32_t bw = 1, bh = 1, bytes = 4;
     format_block(t->format, bw, bh, bytes);
     uint64_t row = uint64_t((w.w + bw - 1) / bw) * bytes, rows = (w.h + bh - 1) / bh;

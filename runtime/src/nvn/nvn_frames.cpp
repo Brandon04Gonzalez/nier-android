@@ -50,6 +50,9 @@
 #include <vector>
 
 #include "nvn_vk.h"
+#include "nvn_retire_refs.h"
+#include "nvn_upload_budget.h"
+#include "nvn_panvk.h"
 #include "platform.h"
 
 namespace nx::nvn {
@@ -142,6 +145,7 @@ uint64_t g_ring_size = 0, g_head = 0, g_tail = 0, g_begin = 0;
 VkBuffer g_spill_buf = VK_NULL_HANDLE;
 uint8_t* g_spill_ptr = nullptr;
 uint64_t g_spill_size = 0, g_spill_used = 0;
+uint64_t g_panvk_spill_committed = 0;
 
 // Images of destroyed textures, with the serial of the last submit that may still use them.
 std::mutex g_grave_lock;
@@ -187,7 +191,10 @@ void wait_fences(const VkFence* fences, uint32_t n) {
     VkResult r = p_vkWaitForFences(vk_device(), n, fences, VK_TRUE, kFenceTimeout);
     if (r == VK_TIMEOUT) gpu_hung("a submit did not finish in 2 s");
     if (r == VK_ERROR_DEVICE_LOST) gpu_hung("vkWaitForFences");
-    if (r != VK_SUCCESS) log("nvn/vk: vkWaitForFences failed (%d)", int(r));
+    if (r != VK_SUCCESS) {
+        log("nvn/vk: vkWaitForFences failed (%d)", int(r));
+        if (is_panvk()) gpu_hung("PanVK fence error; refusing to recycle live storage");
+    }
     g_times.fence_ns += plat::monotonic_ns() - t0;
 }
 
@@ -493,6 +500,7 @@ VkCommandBuffer frame_begin(bool replay) {
     g_next = (g_next + 1) % g_slot_count;
     g_begin = g_head;
     g_spill_buf = VK_NULL_HANDLE, g_spill_ptr = nullptr, g_spill_size = g_spill_used = 0;
+    g_panvk_spill_committed = 0;
     s.replay = replay, s.part = s.queued = s.waited = 0, s.split_part = -1, s.ok = true;
     s.begin_ns = plat::monotonic_ns();
     g_plan_dispatches = g_seen_dispatches = 0;
@@ -688,6 +696,7 @@ void frame_log(uint64_t frames) {
 }
 
 Upload frame_upload_alloc(uint64_t size, uint64_t align) {
+    const bool panvk = is_panvk();
     auto try_spill = [&](uint64_t sz, uint64_t al) -> Upload {
         uint64_t sat = (g_spill_used + al - 1) & ~(al - 1);
         if (g_spill_buf && sat + sz <= g_spill_size) {
@@ -698,17 +707,20 @@ Upload frame_upload_alloc(uint64_t size, uint64_t align) {
         // If this submit has already spilled >= 48 MB, avoid runaway VkDeviceMemory allocations
         // that trigger Android's Low Memory Killer (LMK) or GPU driver out-of-memory.
         static const uint64_t kMaxSpillBytes = 48ull << 20;
-        if (g_spill_size && (g_head - g_begin) > (frame_ring_size() + kMaxSpillBytes)) {
+        if (!panvk && g_spill_size && (g_head - g_begin) > (frame_ring_size() + kMaxSpillBytes)) {
             return {};
         }
 #endif
+        if (panvk && (!panvk_spill_fits(g_panvk_spill_committed, sz) || al > kPanvkSpillBudget)) return {};
         uint64_t cap = std::max<uint64_t>((sz + al + 0xFFFFFull) & ~0xFFFFFull, 16ull << 20);
+        if (panvk && !panvk_spill_fits(g_panvk_spill_committed, cap)) return {};
         StagingEntry reused{};
         {
             std::lock_guard lk(g_grave_lock);
             size_t best = SIZE_MAX;
             for (size_t i = 0; i < g_staging_pool.size(); i++) {
                 if (g_staging_pool[i].cap >= cap &&
+                    (!panvk || panvk_spill_fits(g_panvk_spill_committed, g_staging_pool[i].cap)) &&
                     (best == SIZE_MAX || g_staging_pool[i].cap < g_staging_pool[best].cap)) {
                     best = i;
                 }
@@ -723,6 +735,7 @@ Upload frame_upload_alloc(uint64_t size, uint64_t align) {
         }
         if (reused.ptr) {
             g_spill_buf = reused.buffer, g_spill_ptr = reused.ptr, g_spill_size = reused.cap, g_spill_used = sz;
+            if (panvk) g_panvk_spill_committed += reused.cap;
             log("nvn/vk: upload ring full (%llu MB in this submit): reused %llu MB spill buffer",
                 (unsigned long long)((g_head - g_begin) >> 20), (unsigned long long)(reused.cap >> 20));
             return {g_spill_buf, 0, g_spill_ptr};
@@ -732,7 +745,11 @@ Upload frame_upload_alloc(uint64_t size, uint64_t align) {
         bi.size = cap;
         bi.usage = kUploadUsage;
         VkBuffer buffer = VK_NULL_HANDLE;
-        if (p_vkCreateBuffer(d, &bi, nullptr, &buffer) != VK_SUCCESS) return {};
+        VkResult result = p_vkCreateBuffer(d, &bi, nullptr, &buffer);
+        if (result != VK_SUCCESS) {
+            if (panvk) log("nier: PanVK spill vkCreateBuffer failed %d, %llu bytes", int(result), (unsigned long long)cap);
+            return {};
+        }
         VkMemoryRequirements req{};
         p_vkGetBufferMemoryRequirements(d, buffer, &req);
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -741,8 +758,23 @@ Upload frame_upload_alloc(uint64_t size, uint64_t align) {
             memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         VkDeviceMemory memory = VK_NULL_HANDLE;
         void* p = nullptr;
-        if (p_vkAllocateMemory(d, &ai, nullptr, &memory) != VK_SUCCESS || p_vkBindBufferMemory(d, buffer, memory, 0) ||
-            p_vkMapMemory(d, memory, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) {
+        if (panvk && !panvk_spill_fits(g_panvk_spill_committed, req.size)) {
+            p_vkDestroyBuffer(d, buffer, nullptr);
+            return {};
+        }
+        const char* operation = "vkAllocateMemory";
+        result = p_vkAllocateMemory(d, &ai, nullptr, &memory);
+        if (result != VK_SUCCESS) memory = VK_NULL_HANDLE;
+        else {
+            operation = "vkBindBufferMemory";
+            result = p_vkBindBufferMemory(d, buffer, memory, 0);
+            if (result == VK_SUCCESS) {
+                operation = "vkMapMemory";
+                result = p_vkMapMemory(d, memory, 0, VK_WHOLE_SIZE, 0, &p);
+            }
+        }
+        if (result != VK_SUCCESS || !p) {
+            if (panvk) log("nier: PanVK spill %s failed %d, %llu bytes", operation, int(result), (unsigned long long)req.size);
             p_vkDestroyBuffer(d, buffer, nullptr);
             if (memory) p_vkFreeMemory(d, memory, nullptr);
             return {};
@@ -753,6 +785,7 @@ Upload frame_upload_alloc(uint64_t size, uint64_t align) {
         }
         g_staging_count++, g_staging_bytes += cap;
         g_spill_buf = buffer, g_spill_ptr = static_cast<uint8_t*>(p), g_spill_size = cap, g_spill_used = sz;
+        if (panvk) g_panvk_spill_committed += req.size;
         log("nvn/vk: upload ring full (%llu MB in this submit): spilled %llu MB",
             (unsigned long long)((g_head - g_begin) >> 20), (unsigned long long)(cap >> 20));
         return {g_spill_buf, 0, g_spill_ptr};
@@ -760,11 +793,28 @@ Upload frame_upload_alloc(uint64_t size, uint64_t align) {
     if (g_spill_buf) {
         if (Upload u = try_spill(size, align); u.buffer) return u;
     }
+    if (panvk && size > g_ring_size) {
+        if (Upload u = try_spill(size, align); u.buffer) return u;
+        log("nier: PanVK oversized upload %llu bytes exceeds safe ring/spill capacity", (unsigned long long)size);
+        std::abort();
+    }
     uint64_t at = (g_head + align - 1) & ~(align - 1);
     if (at % g_ring_size + size > g_ring_size) at += g_ring_size - at % g_ring_size;  // never split: the next lap
     while (at + size > g_tail + g_ring_size)  // the oldest submits' data is still read: wait for them
         if (!retire_oldest()) {
+            if (panvk && empty_submit_can_skip_padding(g_head, g_begin, at, size, g_ring_size)) {
+                g_tail = g_begin = g_head = at;
+                break;
+            }
             if (Upload u = try_spill(size, align); u.buffer) return u;
+            if (panvk) {
+                // No safe allocation remains. Do not overwrite recorded or cross-part
+                // references. Callers require a valid pointer; fail before copying.
+                log("nier: PanVK upload capacity exhausted: ring used %llu, requested %llu, spill committed %llu; refusing unsafe wrap",
+                    (unsigned long long)(g_head - g_begin), (unsigned long long)size,
+                    (unsigned long long)g_panvk_spill_committed);
+                std::abort();
+            }
             // The submit's parts queued so far may still read its data: wait for them first.
             if (g_current && g_current->waited < g_current->part) {
                 VkFence fences[kMaxParts];
@@ -776,6 +826,10 @@ Upload frame_upload_alloc(uint64_t size, uint64_t align) {
             replay::dedup_reset();
             break;
         }
+    if (panvk && !upload_ring_fits(g_ring_size, g_tail, at, size)) {
+        log("nier: PanVK upload ring range validation failed");
+        std::abort();
+    }
     g_head = at + size;
     uint64_t off = at % g_ring_size;
     return {g_ring, off, g_ring_ptr + off};
@@ -900,14 +954,40 @@ void free_retired_images(uint64_t completed) {
         g_staging.erase(done, g_staging.end());
     }
     for (auto& [b, m] : staging) p_vkDestroyBuffer(vk_device(), b, nullptr), p_vkFreeMemory(vk_device(), m, nullptr);
-    for (auto& img : dead) {
-        if (!img || !img->image) continue;
-        if (img.use_count() > 1) continue;  // another live texture shares it (image_of): freed with the last one
-        forget_image_views(*img);
-        if (img->view) p_vkDestroyImageView(vk_device(), img->view, nullptr);
-        p_vkDestroyImage(vk_device(), img->image, nullptr);
-        if (img->memory) p_vkFreeMemory(vk_device(), img->memory, nullptr);
-        img->image = VK_NULL_HANDLE, img->memory = VK_NULL_HANDLE, img->view = VK_NULL_HANDLE;
+    // Preserve the qualified system-driver path. Enable the retirement correction
+    // only for a positively identified Mesa PanVK driver, not every ARM Mali GPU.
+    static const bool panvk_retire = [] {
+        const char* e = std::getenv("NX_NIER_PANVK_RETIRE");
+        if (e && e[0] == '0') return false;
+        const bool enabled = is_panvk();
+        if (enabled) log("nier: PanVK shared-image retirement correction enabled");
+        return enabled;
+    }();
+    auto destroy_image = [](GpuImage& img) {
+        if (!img.image) return false;
+        forget_image_views(img);
+        if (img.view) p_vkDestroyImageView(vk_device(), img.view, nullptr);
+        p_vkDestroyImage(vk_device(), img.image, nullptr);
+        if (img.memory) p_vkFreeMemory(vk_device(), img.memory, nullptr);
+        img.image = VK_NULL_HANDLE, img.memory = VK_NULL_HANDLE, img.view = VK_NULL_HANDLE;
+        return true;
+    };
+    if (panvk_retire) {
+        static uint64_t shared = 0, freed = 0, last = 0;
+        const auto stats = release_retired_image_refs(dead, destroy_image);
+        shared += stats.shared;
+        freed += stats.destroyed;
+        const uint64_t now = plat::monotonic_ns();
+        if (now - last >= 30'000'000'000ull) {
+            log("nier: PanVK image retirement: %llu shared refs dropped, %llu images freed (cumulative)",
+                (unsigned long long)shared, (unsigned long long)freed);
+            last = now;
+        }
+    } else {
+        for (auto& img : dead) {
+            if (!img || !img->image || img.use_count() > 1) continue;
+            destroy_image(*img);
+        }
     }
 }
 
@@ -931,6 +1011,9 @@ Texture::~Texture() {
 // to RGBA8 staged 312 MB in one submit, wrapping over its own data before the GPU had copied it (DEBUG-2 #72). Freed
 // once the submit being recorded is retired (as images in the grave). Falls back to the ring if allocation fails.
 Upload staging_alloc(uint64_t size) {
+    // Coalesce typical texture uploads into the checked ring or its reusable
+    // spill blocks on PanVK rather than mapping a new VkDeviceMemory per texture.
+    if (is_panvk() && async_gpu() && size <= (128ull << 20)) return frame_upload_alloc(size, 16);
     g_staging_count++, g_staging_bytes += size;
     VkDevice d = vk_device();
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
