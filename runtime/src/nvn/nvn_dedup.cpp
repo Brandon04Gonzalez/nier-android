@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "nvn_draw_state.h"
+#include "platform.h"
 
 namespace nx::nvn {
 uint64_t hash_memory(const uint8_t* p, uint64_t size);  // nvn_sampler.cpp
@@ -26,10 +27,15 @@ namespace {
 struct Entry {
     uint64_t size = 0, padded = 0;
     Upload upload;
+    bool persistent = false;  // trimmed vertex bindings may only reuse copies in the upload ring
 };
 // By host address; several sizes of one address are rare, so the latest one is kept.
 std::map<const uint8_t*, Entry> g_copies;
 uint64_t g_saved = 0, g_copied = 0;
+struct TrimStats {
+    uint64_t calls = 0, reused = 0, copied = 0, fallbacks = 0;
+    uint64_t fallback_copied = 0, prefix_requested = 0, discarded_probes = 0, fallback_copy_ns = 0;
+} g_trim;
 
 // In front of the map (a tree walk per bound buffer of every draw, and most are hits): a slot per address hash with a
 // copy of that address's entry in g_copies. A slot of the current generation always equals the map's entry: both are
@@ -76,7 +82,9 @@ void count_copy(const uint8_t* p, uint64_t size) {
 
 UploadKind g_upload_kind = kUploadOther;
 
-Upload dedup_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align) {
+static Upload dedup_upload_impl(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align,
+                                bool persistent, uint64_t required_offset, bool trimmed) {
+    if (trimmed) g_trim.calls++;
     if (!p || !size) {
         Upload u = upload_alloc(padded, align);
         std::memset(u.ptr, 0, padded);
@@ -92,23 +100,55 @@ Upload dedup_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t a
         f = {p, g_generation, it->second};
         e = &f.entry;
     }
-    if (e && e->size == size && e->padded == padded && e->upload.offset % align == 0) {
+    if (e && (persistent || !e->persistent) && e->size == size && e->padded == padded &&
+        e->upload.offset >= required_offset && e->upload.offset % align == 0) {
         g_saved += padded;
+        if (trimmed) g_trim.reused++;
         return e->upload;
     }
     Upload u;
-    if (g_upload_kind != kUploadOther && cache_upload(p, size, padded, align, u)) {  // nvn_buffer_cache.cpp
-        g_copies[p] = {size, padded, u};
-        f = {p, g_generation, {size, padded, u}};
+    if (persistent && g_upload_kind != kUploadOther && cache_upload(p, size, padded, align, u)) {  // nvn_buffer_cache.cpp
+        g_copies[p] = {size, padded, u, true};
+        f = {p, g_generation, {size, padded, u, true}};
         return u;
     }
     u = upload_alloc(padded, align);
+    const bool prefix = u.offset < required_offset;
+    if (prefix) {
+        // The small allocation cannot be bound at offset - required_offset. Reserve a prefix before copying;
+        // cache the corrected subrange below so later draws do not repeat this fallback. The caller bounds
+        // required_offset + padded by the validated vertex stream range (at most 64 MiB).
+        u = upload_alloc(required_offset + padded, align);
+        u.offset += required_offset, u.ptr += required_offset;
+        g_trim.fallbacks++;
+        g_trim.prefix_requested += required_offset + padded;
+        g_trim.discarded_probes += padded;
+    }
+    const uint64_t copy_start = prefix ? plat::monotonic_ns() : 0;
     std::memcpy(u.ptr, p, size);
     if (padded > size) std::memset(u.ptr + size, 0, padded - size);
+    if (trimmed) g_trim.copied += size;
+    if (prefix) {
+        g_trim.fallback_copied += size;
+        g_trim.fallback_copy_ns += plat::monotonic_ns() - copy_start;
+    }
     if (upload_stats_on()) count_copy(p, size);
     g_copies[p] = {size, padded, u};
     f = {p, g_generation, {size, padded, u}};
     g_copied += padded;
+    return u;
+}
+
+Upload dedup_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align, bool persistent) {
+    return dedup_upload_impl(p, size, padded, align, persistent, 0, false);
+}
+
+Upload dedup_vertex_range(const uint8_t* base, uint64_t from, uint64_t end) {
+    // draw_inputs validated 0 <= from < end <= stream size and aligned from to 256 bytes. Keep the cached Upload
+    // anchored at the copied bytes; only the returned binding is rebased to preserve the draw's vertex indices.
+    const uint64_t size = end - from, padded = (size + 15) & ~15ull;
+    Upload u = dedup_upload_impl(base + from, size, padded, 16, false, from, true);
+    u.offset -= from, u.ptr -= from;
     return u;
 }
 
@@ -155,6 +195,14 @@ void dedup_log() {
     if (g_copied + g_saved)
         log("nvn: uploads copied %.1f MB, reused %.1f MB", double(g_copied) / 1e6, double(g_saved) / 1e6);
     g_copied = g_saved = 0;
+    if (g_trim.calls)
+        log("nvn: trimmed vertices: %llu calls, %llu reused, %.2f MB copied; %llu prefix fallbacks "
+            "(%.2f MB copied, %.2f MB prefix space requested, %.2f MB discarded probes, %.2f ms copying)",
+            (unsigned long long)g_trim.calls, (unsigned long long)g_trim.reused, double(g_trim.copied) / 1e6,
+            (unsigned long long)g_trim.fallbacks, double(g_trim.fallback_copied) / 1e6,
+            double(g_trim.prefix_requested) / 1e6, double(g_trim.discarded_probes) / 1e6,
+            double(g_trim.fallback_copy_ns) / 1e6);
+    g_trim = {};
     static const char* names[kUploadKinds] = {"other", "vertex", "index", "uniform/storage"};
     for (int k = 0; k < kUploadKinds; k++) {
         KindStats& s = g_kind[k];
