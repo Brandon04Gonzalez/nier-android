@@ -489,13 +489,17 @@ bool draw_inputs(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, const C
         uint64_t from = 0, end = 0;
         if (ranged && size > 4096 && s < g_state.streams.size()) {
             const VertexStream& st = g_state.streams[s];
+            // A stream has one divisor and stride for all its attributes. Keep the unsigned additions below
+            // per attribute: combining their offsets before adding the stream base can change wraparound.
+            const uint64_t first = st.divisor ? inst_lo / st.divisor : lo;
+            const uint64_t last = st.divisor ? inst_hi / st.divisor : hi;
+            const uint64_t first_byte = first * st.stride, last_byte = last * st.stride;
             from = UINT64_MAX;
             for (const ShaderIo& io : vs->refl.inputs) {
                 if (io.location >= g_state.attribs.size() || g_state.attribs[io.location].stream != s) continue;
                 const VertexAttrib& va = g_state.attribs[io.location];
-                uint64_t first = st.divisor ? inst_lo / st.divisor : lo, last = st.divisor ? inst_hi / st.divisor : hi;
-                from = std::min(from, first * st.stride + va.offset);
-                end = std::max(end, last * st.stride + va.offset + vk_block_bytes(vk_vertex_format(va.format)));
+                from = std::min(from, first_byte + va.offset);
+                end = std::max(end, last_byte + va.offset + vk_block_bytes(vk_vertex_format(va.format)));
             }
             from &= ~uint64_t(255);  // the attributes keep their alignment
         }
