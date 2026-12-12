@@ -84,13 +84,31 @@ std::shared_ptr<std::vector<uint8_t>> alloc_before(const uint8_t* src, uint64_t 
     return v;
 }
 
-// The regions overlapping [p, p + size), in address order.
+// A non-owning query over the current disjoint region map. Nothing is kept between calls. Contained
+// reads/binds need no vector; their fallbacks materialize iterators before any operation can modify the map.
+struct RegionRange {
+    It first, last;
+    bool empty() const { return first == last; }
+    std::vector<It> materialize() const {
+        std::vector<It> regions;
+        for (It it = first; it != last; ++it) regions.push_back(it);
+        return regions;
+    }
+};
+
+// Preserve the existing predecessor test even for size == 0: a point inside a region still includes it.
+RegionRange overlap_query(const uint8_t* p, uint64_t size) {
+    It next = g_regions.upper_bound(p), first = next;
+    if (next != g_regions.begin() && std::prev(next)->first + std::prev(next)->second.size > p)
+        first = std::prev(next);
+    It last = next;
+    for (; last != g_regions.end() && last->first < p + size; ++last) {}
+    return {first, last};
+}
+
+// Callers that need the individual iterators retain their original owning vector.
 std::vector<It> overlapping(const uint8_t* p, uint64_t size) {
-    std::vector<It> v;
-    It it = g_regions.upper_bound(p);
-    if (it != g_regions.begin() && std::prev(it)->first + std::prev(it)->second.size > p) v.push_back(std::prev(it));
-    for (; it != g_regions.end() && it->first < p + size; ++it) v.push_back(it);
-    return v;
+    return overlap_query(p, size).materialize();
 }
 
 // `bytes` of upload memory whose byte `anchor` is kAlign aligned (so it can start a binding).
@@ -144,9 +162,9 @@ Upload at(const It& it, uint64_t off) { return {it->second.up.buffer, it->second
 // [p, p + size) as a sub-range of one region, bindable at `align` (at most the device's descriptor alignment; the
 // callers ask 256 for descriptors) with `padded` bytes behind it: else end(). A copy is anchored at its first writer,
 // so two pointers aligned in guest memory are aligned in the copy.
-It containing(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align, const std::vector<It>& regions) {
-    if (regions.size() != 1) return g_regions.end();
-    It it = regions[0];
+It containing(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align, const RegionRange& regions) {
+    if (regions.empty() || std::next(regions.first) != regions.last) return g_regions.end();
+    It it = regions.first;
     uint64_t off = uint64_t(p - it->first);
     if (p < it->first || off + size > it->second.size || off + padded > it->second.cap) return g_regions.end();
     if ((it->second.up.offset + off) % std::clamp<uint64_t>(align, 1, bind_align())) return g_regions.end();
@@ -288,14 +306,15 @@ void written_count_bind() { g_binds++; }
 
 Upload written_bind(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_t padded) {
     g_binds++;
-    std::vector<It> old = overlapping(p, size);
-    if (old.empty() && adopt(cb, p, size, padded)) old = overlapping(p, size);  // the last submit's result, on the GPU
-    if (It it = containing(p, size, padded, bind_align(), old); it != g_regions.end()) {
+    RegionRange query = overlap_query(p, size);
+    if (query.empty() && adopt(cb, p, size, padded)) query = overlap_query(p, size);  // the last submit's result, on the GPU
+    if (It it = containing(p, size, padded, bind_align(), query); it != g_regions.end()) {
         write_after_read(cb);
         g_shared++;
         return at(it, uint64_t(p - it->first));
     }
     // A new range, or one meeting others (or misaligned in its copy): one copy covering all of them, anchored at p.
+    const std::vector<It> old = query.materialize();
     const uint8_t* lo = p;
     const uint8_t* hi = p + size;
     for (It it : old) lo = std::min(lo, it->first), hi = std::max(hi, it->first + it->second.size);
@@ -323,16 +342,17 @@ Upload written_bind(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_
 
 bool written_read(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align, Upload& out) {
     if (!p || !size || written_separate() || (g_regions.empty() && g_carries.empty())) return false;
-    std::vector<It> regions = overlapping(p, size);
-    if (regions.empty() && adopt(cb, p, size, padded)) regions = overlapping(p, size);  // the last submit's result
-    if (regions.empty()) return false;
-    if (It it = containing(p, size, padded, align, regions); it != g_regions.end()) {
+    RegionRange query = overlap_query(p, size);
+    if (query.empty() && adopt(cb, p, size, padded)) query = overlap_query(p, size);  // the last submit's result
+    if (query.empty()) return false;
+    if (It it = containing(p, size, padded, align, query); it != g_regions.end()) {
         g_shared++, g_read = true;
         out = at(it, uint64_t(p - it->first));
         return true;
     }
     // Partly written, or not bindable in place: a copy of its own, the written parts copied in on the GPU. This is
     // what the range holds at this point of the submit (later dispatches do not change it).
+    const std::vector<It> regions = query.materialize();
     draw_end_rendering(cb, 2);
     out = upload_alloc(std::max(padded, size), std::max<uint64_t>(align, 16));
     // Only the bytes no region covers come from the guest: deferred write-backs over the rest need not land first
@@ -358,7 +378,7 @@ Upload read_upload(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_t
 }
 
 bool written_overlaps(const uint8_t* p, uint64_t size) {
-    return p && size && !g_regions.empty() && !overlapping(p, size).empty();
+    return p && size && !g_regions.empty() && !overlap_query(p, size).empty();
 }
 
 // The parts of [p, p + size) inside regions of this submit, in address order, and whether they cover all of it.
