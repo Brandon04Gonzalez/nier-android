@@ -6,6 +6,7 @@
 #include <tuple>
 
 #include "nvn_vk.h"
+#include "nvn_panvk.h"
 
 namespace nx::nvn {
 
@@ -256,8 +257,16 @@ GpuImage* image_of(uint64_t guest) {
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (!check(p_vkAllocateMemory(vk_device(), &ai, nullptr, &img->memory), "vkAllocateMemory")) return nullptr;
-    p_vkBindImageMemory(vk_device(), img->image, img->memory, 0);
+    if (!check(p_vkAllocateMemory(vk_device(), &ai, nullptr, &img->memory), "vkAllocateMemory")) {
+        if (is_panvk()) p_vkDestroyImage(vk_device(), img->image, nullptr);
+        return nullptr;
+    }
+    VkResult bound = p_vkBindImageMemory(vk_device(), img->image, img->memory, 0);
+    if (is_panvk() && !check(bound, "vkBindImageMemory")) {
+        p_vkDestroyImage(vk_device(), img->image, nullptr);
+        p_vkFreeMemory(vk_device(), img->memory, nullptr);
+        return nullptr;
+    }
     constexpr VkComponentSwizzle kSwizzle[] = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R,
                                                VK_COMPONENT_SWIZZLE_G,    VK_COMPONENT_SWIZZLE_B,   VK_COMPONENT_SWIZZLE_A};
     img->swizzle = {kSwizzle[t->swizzle[0]], kSwizzle[t->swizzle[1]], kSwizzle[t->swizzle[2]], kSwizzle[t->swizzle[3]]};
@@ -268,7 +277,12 @@ GpuImage* image_of(uint64_t guest) {
     // A sampled depth/stencil view reads depth.
     vi.subresourceRange = {aspect == 3 ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT) : img->aspect, 0, img->levels, 0,
                            img->layers};
-    check(p_vkCreateImageView(vk_device(), &vi, nullptr, &img->view), "vkCreateImageView");
+    bool made_view = check(p_vkCreateImageView(vk_device(), &vi, nullptr, &img->view), "vkCreateImageView");
+    if (is_panvk() && !made_view) {
+        p_vkDestroyImage(vk_device(), img->image, nullptr);
+        p_vkFreeMemory(vk_device(), img->memory, nullptr);
+        return nullptr;
+    }
     static uint64_t created = 0;
     if (g_trace || ++created % 1000 == 0)  // a sample of what keeps being created
         log("nvn/vk: image %llu for texture %llx (memory %llx): %ux%u x%u layers, %u levels, target %u format %#x -> %d",

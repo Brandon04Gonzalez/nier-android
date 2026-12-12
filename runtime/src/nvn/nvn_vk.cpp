@@ -21,6 +21,8 @@
 #include <vector>
 
 #include "nvn_vk.h"
+#include "nvn_upload_budget.h"
+#include "nvn_panvk.h"
 #include "platform.h"
 
 #include <nx/game.h>
@@ -63,6 +65,7 @@ struct PresentOrigin { uint32_t id = 0; uint64_t origin = 0; };
 PresentOrigin g_present_origins[64];
 std::atomic<uint64_t> g_picture_latency{0};  // ns, smoothed
 bool g_dynamic_rendering = true;  // vkCmdBeginRendering (core 1.3); else render pass objects
+std::atomic<bool> g_panvk{false};
 bool g_integrated = false;
 bool g_require_sg32 = false;  // compute pipelines are made with a required subgroup size of 32 (Maxwell's warp)  // the chosen GPU is an integrated one (unified memory, the GPU is the long side)
 VkPhysicalDeviceProperties g_device_props{};
@@ -74,7 +77,7 @@ VkBuffer g_upload = VK_NULL_HANDLE;
 VkDeviceMemory g_upload_memory = VK_NULL_HANDLE;
 uint8_t* g_upload_ptr = nullptr;
 uint64_t g_upload_size = 0, g_upload_used = 0;
-void make_upload_buffer(uint64_t size);
+bool make_upload_buffer(uint64_t size);
 
 // Commands the Hades bridge intercepts are not in the generated table: ours are loaded here.
 PFN_vkEnumerateInstanceExtensionProperties p_enum_instance_ext = nullptr;
@@ -243,7 +246,15 @@ bool init() {
         VkPhysicalDeviceSubgroupSizeControlProperties sgc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         p2.pNext = v13 ? &sgc : nullptr;
+        VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        const bool driver_props = props.apiVersion >= VK_API_VERSION_1_2 || has_extension(dext, "VK_KHR_driver_properties");
+        if (driver_props) {
+            if (v13) sgc.pNext = &driver;
+            else p2.pNext = &driver;
+        }
         p_vkGetPhysicalDeviceProperties2(g_physical, &p2);
+        g_panvk.store(driver_props && driver.driverID == VK_DRIVER_ID_MESA_PANVK, std::memory_order_release);
+        if (driver_props) log("nvn/vk: driver ID %u name %s info %s", unsigned(driver.driverID), driver.driverName, driver.driverInfo);
         const char* e = std::getenv("NX_SUBGROUP32");
         bool can = f13.subgroupSizeControl && sgc.minSubgroupSize <= 32 && sgc.maxSubgroupSize >= 32 &&
                    (sgc.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
@@ -343,8 +354,28 @@ bool init() {
 #endif
         if (const char* e = std::getenv("NX_UPLOAD_RING_MB"))  // config.txt; 16..1024
             if (long v = std::atol(e); v >= 16 && v <= 1024) ring_mb = uint64_t(v);
+        // The recorded PanVK transition exceeded 128 MiB. Reserve extra room
+        // before scene-load allocation pressure begins; preserve stock-driver settings.
+        const uint64_t original_mb = ring_mb;
+#if defined(__ANDROID__)
+        if (is_panvk()) {
+            ring_mb = std::max<uint64_t>(ring_mb, 384);
+            if (const char* e = std::getenv("NX_NIER_PANVK_RING_MB"))
+                if (long v = std::atol(e); v >= 16 && v <= 512) ring_mb = uint64_t(v);
+            log("nier: PanVK allocation limits: maxMemoryAllocationCount %u; %u memory heaps",
+                props.limits.maxMemoryAllocationCount, g_memory.memoryHeapCount);
+            for (uint32_t i = 0; i < g_memory.memoryHeapCount; ++i)
+                log("nier: PanVK heap %u: %.1f MiB, flags %#x", i,
+                    double(g_memory.memoryHeaps[i].size) / 1048576.0, g_memory.memoryHeaps[i].flags);
+        }
+#endif
+        if (!make_upload_buffer(ring_mb << 20)) {
+            if (!is_panvk() || ring_mb == original_mb || !make_upload_buffer(original_mb << 20))
+                return false;
+            ring_mb = original_mb;
+            log("nier: PanVK larger ring unavailable; using original size");
+        }
         log("nvn/vk: upload ring %llu MB", (unsigned long long)ring_mb);
-        make_upload_buffer(ring_mb << 20);
     }
     if (async_gpu())
         frame_init(g_pool, g_family, g_upload, g_upload_ptr, g_upload_size);  // the upload buffer: the slots' ring
@@ -492,6 +523,7 @@ const VkPhysicalDeviceFeatures& vk_features() { return g_features; }
 bool is_xclipse() {
     return std::strstr(g_device_props.deviceName, "Xclipse") != nullptr || g_device_props.vendorID == 0x144d;
 }
+bool is_panvk() { return g_panvk.load(std::memory_order_acquire); }
 bool is_mali() {
     return std::strstr(g_device_props.deviceName, "Mali") != nullptr || g_device_props.vendorID == 0x13b5;
 }
@@ -522,6 +554,10 @@ uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want) {
 Upload upload_alloc(uint64_t size, uint64_t align) {
     if (async_gpu()) return frame_upload_alloc(size, align);
     uint64_t at = (g_upload_used + align - 1) & ~(align - 1);
+    if (is_panvk() && !upload_ring_fits(g_upload_size, 0, at, size)) {
+        log("nier: PanVK synchronous upload capacity exhausted; stopping before unsafe wrap");
+        std::abort();
+    }
     if (at + size > g_upload_size) {
         log("nvn/vk: upload buffer full (%llu + %llu bytes)", (unsigned long long)at, (unsigned long long)size);
         at = 0;  // wraps: this submit's earlier data may be overwritten (grow the buffer when this shows)
@@ -564,22 +600,44 @@ VkDescriptorPool make_descriptor_pool() {
 
 namespace {
 
-void make_upload_buffer(uint64_t size) {
+bool make_upload_buffer(uint64_t size) {
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = size;
     bi.usage = kUploadUsage;
-    p_vkCreateBuffer(g_device, &bi, nullptr, &g_upload);
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    if (!check(p_vkCreateBuffer(g_device, &bi, nullptr, &buffer), "upload ring vkCreateBuffer")) return false;
+    auto fail = [&] {
+        p_vkDestroyBuffer(g_device, buffer, nullptr);
+        if (memory) p_vkFreeMemory(g_device, memory, nullptr);
+        return false;
+    };
     VkMemoryRequirements req{};
-    p_vkGetBufferMemoryRequirements(g_device, g_upload, &req);
+    p_vkGetBufferMemoryRequirements(g_device, buffer, &req);
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     ai.allocationSize = req.size;
-    ai.memoryTypeIndex = upload_memory_type(req.memoryTypeBits);  // nvn_caps.cpp (NX_RING_CACHED)
-    p_vkAllocateMemory(g_device, &ai, nullptr, &g_upload_memory);
-    p_vkBindBufferMemory(g_device, g_upload, g_upload_memory, 0);
+    ai.memoryTypeIndex = upload_memory_type(req.memoryTypeBits);
+    if (ai.memoryTypeIndex >= g_memory.memoryTypeCount ||
+        !(req.memoryTypeBits & (1u << ai.memoryTypeIndex)) ||
+        (g_memory.memoryTypes[ai.memoryTypeIndex].propertyFlags &
+         (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) !=
+         (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+        log("nvn/vk: upload ring has no compatible host-coherent memory type");
+        return fail();
+    }
+    if (!check(p_vkAllocateMemory(g_device, &ai, nullptr, &memory), "upload ring vkAllocateMemory")) {
+        memory = VK_NULL_HANDLE;
+        return fail();
+    }
+    if (!check(p_vkBindBufferMemory(g_device, buffer, memory, 0), "upload ring vkBindBufferMemory")) return fail();
     void* p = nullptr;
-    p_vkMapMemory(g_device, g_upload_memory, 0, VK_WHOLE_SIZE, 0, &p);
+    if (!check(p_vkMapMemory(g_device, memory, 0, VK_WHOLE_SIZE, 0, &p), "upload ring vkMapMemory")) return fail();
+    if (!p) { p_vkUnmapMemory(g_device, memory); return fail(); }
+    g_upload = buffer;
+    g_upload_memory = memory;
     g_upload_ptr = static_cast<uint8_t*>(p);
     g_upload_size = size;
+    return true;
 }
 
 bool g_cb_replay = false;  // synchronous: what g_cb holds (NX_GPU_PROFILE=3 counts presents apart)
