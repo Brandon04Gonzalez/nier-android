@@ -517,17 +517,8 @@ bool draw_inputs(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, const C
                     vs->hash.c_str());
         }
         if (ranged && from < end && end <= size && (from > 0 || end + 4096 < size) && !written_overlaps(p, size)) {
-            // A persistent-cache block starts at offset zero and may not allow rebasing by `from`.
-            // Keep these trimmed copies in the ring so a cache hit does not add a second prefix allocation.
-            Upload u = dedup_upload(p + from, end - from, (end - from + 15) & ~15ull, 16, false);
-            if (u.offset >= from) {
-                u.offset -= from, u.ptr -= from;
-            } else {  // too near the ring's start to bind at offset - from: a copy of [0, end) with only the fetched part
-                u = upload_alloc((end + 15) & ~15ull, 16);
-                frame_guest_read(p + from, end - from, kReadVertex);
-                std::memcpy(u.ptr + from, p + from, end - from);
-            }
-            in.vertex[s] = u;
+            // Preserve the original vertex indices and reuse a corrected prefix allocation when one was needed.
+            in.vertex[s] = dedup_vertex_range(p, from, end);
         } else {
             in.vertex[s] = read_upload(cb, p, size, std::max<uint64_t>((size + 15) & ~15ull, 16), 16);
         }
