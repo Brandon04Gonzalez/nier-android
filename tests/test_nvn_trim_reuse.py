@@ -22,6 +22,7 @@ PRELUDE = r'''
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "nvn_index_bounds.h"
 
 using VkBuffer = uint64_t;
 using VkCommandBuffer = uint64_t;
@@ -271,7 +272,7 @@ def main():
         src, exe = Path(tmp) / "test.cpp", Path(tmp) / "test"
         src.write_text(PRELUDE + dedup + trim + TESTS)
         subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
-                        str(src), "-o", str(exe)], check=True)
+                        "-I", str(nvn), str(src), "-o", str(exe)], check=True)
         for case in cases:
             subprocess.run([str(exe), case], check=True)
             print("PASS", case, flush=True)

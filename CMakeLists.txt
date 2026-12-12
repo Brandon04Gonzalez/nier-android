@@ -39,6 +39,8 @@ option(NX_RELEASE "Public build: no nx.log file, no file-triggered diagnostics" 
 option(NX_DIAGNOSTICS "Unified low-overhead diagnostics (video, buffers, render lock, audio) for Test Shoo" OFF)
 if(NX_TESTS AND NOT ANDROID)
     enable_testing()
+    add_executable(index_bounds_test tests/nvn_index_bounds_test.cpp)
+    add_test(NAME index_bounds COMMAND index_bounds_test)
     add_executable(gpu_pick_test tests/gpu_pick_test.cpp runtime/src/nvn/nvn_gpu_pick.cpp)
     target_compile_definitions(gpu_pick_test PRIVATE NX_GPU_PICK_STANDALONE)
     target_include_directories(gpu_pick_test PRIVATE runtime/src/nvn)

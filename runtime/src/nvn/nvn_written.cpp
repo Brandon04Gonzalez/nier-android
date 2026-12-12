@@ -20,6 +20,7 @@
 #endif
 
 #include "nvn_draw_state.h"
+#include "nvn_index_bounds.h"
 #include "platform.h"
 
 namespace nx::nvn {
@@ -454,15 +455,7 @@ static bool fetched_range(bool indexed, const Cmd& c, uint64_t& lo, uint64_t& hi
     if (indexed) {
         const uint8_t* p = guest_bytes(c.a[0]);
         if (!p) return false;
-        uint32_t isz = index_size(c.mask), restart = isz == 1 ? 0xFF : isz == 2 ? 0xFFFF : 0xFFFFFFFFu;
-        uint32_t mn = UINT32_MAX, mx = 0;
-        for (uint32_t k = 0; k < count; k++) {
-            uint32_t v = isz == 1 ? p[k] : isz == 2 ? reinterpret_cast<const uint16_t*>(p)[k] : reinterpret_cast<const uint32_t*>(p)[k];
-            if (v == restart) continue;
-            mn = std::min(mn, v), mx = std::max(mx, v);
-        }
-        if (mn == UINT32_MAX || int64_t(mn) + c.i[1] < 0) return false;
-        lo = uint64_t(int64_t(mn) + c.i[1]), hi = uint64_t(int64_t(mx) + c.i[1]);
+        if (!fetched_index_range(p, count, index_size(c.mask), c.i[1], lo, hi)) return false;
     } else {
         lo = uint32_t(c.i[0]), hi = uint64_t(uint32_t(c.i[0])) + count - 1;
     }
@@ -484,7 +477,9 @@ bool draw_inputs(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, const C
     static const bool trim = !(std::getenv("NX_VERTEX_TRIM") && std::getenv("NX_VERTEX_TRIM")[0] == '0');
     uint64_t lo = 0, hi = 0, inst_lo = 0, inst_hi = 0;
     // From the command, not `indexed`: draw_inputs_shared asks for the vertex streams of an indexed draw with false.
-    const bool ranged = trim && !g_draw_untrimmed && fetched_range(c.op == Cmd::DrawElements, c, lo, hi, inst_lo, inst_hi);
+    const bool ranged = trim && !g_draw_untrimmed &&
+        vertex_trim_needs_range(in.used, g_state.vertex_buffers, g_state.streams.size()) &&
+        fetched_range(c.op == Cmd::DrawElements, c, lo, hi, inst_lo, inst_hi);
     for (uint32_t s = 0; s < 15; s++) {
         if (!(in.used >> s & 1)) continue;
         const Range& r = g_state.vertex_buffers[s];
