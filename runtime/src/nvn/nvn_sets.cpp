@@ -307,6 +307,17 @@ struct Descriptors {
 };
 Descriptors g_sets;
 
+// Only graphics descriptor bindings recorded here, in one command buffer and with one exact pipeline layout.
+// Compute has its own binding point. The masked clear binds no descriptors; present uses another command buffer.
+// No resources are retained: descriptor sets still belong to the submit's pool and sets_begin_submit forgets them.
+struct BoundSets {
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkDescriptorSet sets[4] = {};
+    uint32_t dynamic_count = 0, dynamic_offset[64] = {};
+} g_bound_sets;
+uint64_t g_graphics_binds_issued = 0, g_graphics_binds_skipped = 0;
+
 // The set cache (docs/nvn/android-perf/PLAN.md R3): a set with the same layout and the same writes as one made earlier
 // in this submit is that set. Every draw allocated and wrote up to four sets (~1,500 allocations and ~5,000 writes per
 // course frame), most of it driver time on Adreno; texture sets repeat across the draws of a material, and buffer sets
@@ -599,8 +610,14 @@ void bind_sets(VkCommandBuffer cb, VkPipelineBindPoint point, const ProgramLayou
         uint32_t b = uint32_t(__builtin_ctzll(m));
         offsets[noff++] = d.dynamic >> b & 1 ? d.dynamic_offset[b] : 0;
     }
+    const bool graphics = point == VK_PIPELINE_BIND_POINT_GRAPHICS;
+    const bool reuse = graphics && !draw_slow(kSlowState);
+    BoundSets& bound = g_bound_sets;
+    if (graphics && (bound.cb != cb || bound.layout != layout.layout || !reuse))
+        bound = BoundSets{}, bound.cb = cb, bound.layout = layout.layout;
     if (draw_slow(kSlowEmptySets)) {
         p_vkCmdBindDescriptorSets(cb, point, layout.layout, 0, 4, d.sets, noff, offsets);
+        if (graphics) g_graphics_binds_issued++, bound = BoundSets{};
         return;
     }
     for (uint32_t k = 0; k < 4;) {
@@ -610,7 +627,24 @@ void bind_sets(VkCommandBuffer cb, VkPipelineBindPoint point, const ProgramLayou
         }
         uint32_t n = 1;
         while (k + n < 4 && d.sets[k + n]) n++;
+        // Keep the existing contiguous runs. Changing set 0's offsets need not rebind a separate texture run.
+        const bool same = reuse && std::memcmp(bound.sets + k, d.sets + k, n * sizeof(d.sets[0])) == 0 &&
+                          (k != 0 || (bound.dynamic_count == noff &&
+                                      std::memcmp(bound.dynamic_offset, offsets, noff * sizeof(offsets[0])) == 0));
+        if (same) {
+            g_graphics_binds_skipped++;
+            k += n;
+            continue;
+        }
         p_vkCmdBindDescriptorSets(cb, point, layout.layout, k, n, d.sets + k, k == 0 ? noff : 0, offsets);
+        if (graphics) {
+            g_graphics_binds_issued++;
+            std::memcpy(bound.sets + k, d.sets + k, n * sizeof(d.sets[0]));
+            if (k == 0) {
+                bound.dynamic_count = noff;
+                std::memcpy(bound.dynamic_offset, offsets, noff * sizeof(offsets[0]));
+            }
+        }
         if (gpu_profile_on()) gpu_profile_count(2);
         k += n;
     }
@@ -732,6 +766,7 @@ bool draw_inputs_shared(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, 
 }
 
 void sets_begin_submit() {
+    g_bound_sets = BoundSets{};
     handles_reset();
     g_set_generation++, g_set_used = 0, g_set_arena.clear();
     g_support_used = g_constants_used = 0;
@@ -744,6 +779,10 @@ void sets_log() {
     if (g_set_hits + g_set_misses)
         log("nvn: descriptor sets: %llu reused from the submit's cache, %llu made", (unsigned long long)g_set_hits,
             (unsigned long long)g_set_misses);
+    if (g_graphics_binds_issued + g_graphics_binds_skipped)
+        log("nvn: graphics descriptor binds: %llu runs recorded, %llu already in place",
+            (unsigned long long)g_graphics_binds_issued, (unsigned long long)g_graphics_binds_skipped);
+    g_graphics_binds_issued = g_graphics_binds_skipped = 0;
     g_handle_hits = g_handle_misses = g_sets_skipped = g_set_hits = g_set_misses = 0;
 }
 
